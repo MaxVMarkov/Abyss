@@ -66,6 +66,11 @@ was copied from; DeepSeek V4 support (the `deepseek4` port) came on top of v1.0.
 
 ## v1.3.331 - 2027-01-01
 
+**Fork (MaxVMarkov/Abyss): FITQ 2.0 quants for Ling-3.3-flash (experimental).**
+
+- The fork reads **`BobClawblaw/Ling-3.3-flash-FITQ2-2.5bpw-dense4bpw`** (`pack/fitq.txt`; 171.82 GiB, experts 160.27 GiB; dense 579 `fq4` + 42 `plain8` + exact tensors; 68 x 512 routed experts `fq2p5` code 7, 4.71 MiB blob): CUDA decode, AVX-VNNI CPU lane, split-M BF16 MMA prompt, VRAM/RAM/disk tiers. Docs: [docs/fitq2/README.md](docs/fitq2/README.md).
+- Measured 31.12.2026 on an RTX 5090 + 183.7 GiB RAM (fork `2a41f150`, `v1.3.330-58-g2a41f150`): all 34,816 experts in VRAM or pinned RAM (157.87 GiB RAM tier, `disk evictions are OFF`, `disk 0.00 reads/tok`); decode 22.7 tok/s median (19.3-39.4), ABBA against IQ2_M 34.84 vs 32.30 tok/s at 512 context and 20.09 vs 22.63 at 2K context; prefill 4K/16K/32K 651/1143/1268 tok/s; 9 probes 8/9 as IQ2_M; vision via the standard Ling-3.3-flash F16 mmproj. Uniform code-7/rot-128 experts only, CUDA only, no MTP/NextN or DSpark, no `setup-deepseek.sh --model` entry yet.
+
 **DeepSeek V4.1 pictures in Abyss's own encoder, and wider tests. Thanks to nickles-lee for PRs #91 and #98 to #107.**
 
 - **DeepSeek V4.1: a native image encoder** in `abyss-vision` (`"prep": "dsv41"`, CUDA and HIP; #91). Its weights stay in RAM and a picture borrows about 476 MiB of GPU memory.
