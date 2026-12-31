@@ -1550,6 +1550,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         if (!dflash_mtp_fallback(err)) return false;   // (refused: the MTP block drafts instead)
         if (!dfly_load(err)) return false;     // (Hy4.1-flash's DFly2.1, STRATA_HY4_DFLY)
         if (!inkd_load(err)) return false;     // (Inkling 2 Mini's DSpark, STRATA_INK_DSPARK)
+        if (!lingd_load(err)) return false;    // (Ling-3.3-flash DSpark, STRATA_LING_DSPARK)
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         {
@@ -9430,6 +9431,10 @@ bool Glm5Model::fast_token(int32_t token, std::string& err) {
     }
     if (dsp_ != nullptr && !dspark_commit(p, 1, false, F->cs)) {
         err = "dspark: the context commit";
+        return false;
+    }
+    if (lingd_ != nullptr && !lingd_commit(p, 1, false, F->cs)) {
+        err = "ling dspark: the context commit";
         return false;
     }
     if (inkd_ != nullptr && !inkd_tok_end(p, F->cs)) {

@@ -663,6 +663,7 @@ bool Glm5Model::dspark_load(std::string& err) {
 }
 
 void Glm5Model::dspark_destroy() {
+    lingd_destroy();
     auto* D = (DSparkState*) dsp_;
     if (D == nullptr) return;
     dsp_ = nullptr;
@@ -681,10 +682,11 @@ void Glm5Model::dspark_destroy() {
 
 size_t Glm5Model::dspark_vram_bytes() const {
     const auto* D = (const DSparkState*) dsp_;
-    return D != nullptr ? D->dense_bytes : 0;
+    return (D != nullptr ? D->dense_bytes : 0) + lingd_vram_bytes();
 }
 
 void Glm5Model::dspark_report() const {
+    lingd_report();
     dfly_report();
     const auto* D = (const DSparkState*) dsp_;
     if (D == nullptr || D->drafts == 0) return;
@@ -709,6 +711,7 @@ void Glm5Model::dspark_report() const {
 void Glm5Model::dspark_reset() {
     dflash_reset();
     inkd_reset();
+    lingd_reset();
     auto* D = (DSparkState*) dsp_;
     if (D == nullptr) return;
     D->ctx_lo = D->ctx_end = pos_;
@@ -768,6 +771,7 @@ bool Glm5Model::dspark_commit(int64_t p0, int n, bool prompt, cudaStream_t s) {
 void Glm5Model::dspark_settle() {
     dflash_settle();
     inkd_settle();
+    lingd_settle();
     auto* D = (DSparkState*) dsp_;
     if (D == nullptr || D->win_p0 < 0) return;
     const int64_t p0 = D->win_p0;
@@ -779,6 +783,7 @@ void Glm5Model::dspark_settle() {
 void Glm5Model::dspark_window(int64_t p0, int T) {
     dflash_window(p0, T);
     inkd_window(p0, T);
+    lingd_window(p0, T);
     auto* D = (DSparkState*) dsp_;
     if (D == nullptr) return;
     D->win_p0 = p0;
@@ -842,6 +847,7 @@ void Glm5Model::dspark_upload() {
 }
 
 bool Glm5Model::dspark_draft(int32_t y, int32_t* drafts, float* conf, std::string& err) {
+    if (lingd_ != nullptr) return lingd_draft(y, drafts, conf, err);   // (Ling-3.3-flash official DSpark)
     if (dfly_ != nullptr) return dfly_draft(y, drafts, conf, err);   // (Hy4.1-flash's DFly2.1)
     if (dfl_ != nullptr && (dfl_pick_ || !q35_mtp_on())) return dflash_draft(y, drafts, conf, err);   // (DFlash 2)
     if (inkd_ != nullptr) return inkd_draft(y, drafts, conf, err);   // (Inkling 2 Mini's DSpark)

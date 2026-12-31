@@ -2349,6 +2349,7 @@ bool Glm5Model::fast_qwen35_layers(int64_t p, std::string& err) {
                             g.norm_eps, g.n_embd, F->x, 0, F->xq, 0, 1, s);
         else
         gf::rms_q8(state_, ia == l0_ || gated ? nullptr : F->ffn, Ly.attn_norm, g.norm_eps, g.n_embd, F->x, F->xq, s);
+        if (lingd_ != nullptr && il > l0_) lingd_tap_token(il - 1, state_, s);
         if (prism_l(il) && !prism_in(F->x, g.n_embd, 1, g.n_embd, F->xq, nullptr, 0, s)) { err = "prism: the mixer's input"; return false; }
         abl_cap(il, state_, 1, s);
         if (dfl_ != nullptr) dflash_capture(il, state_, 1, 0, false, s);   // (DFlash 2's features: the 27B's)
@@ -2413,6 +2414,7 @@ bool Glm5Model::fast_qwen35_layers(int64_t p, std::string& err) {
                         g.norm_eps, g.n_embd, F->head_x, 0, F->head_xq, 0, 1, s);
     else
     gf::rms_q8(state_, F->ffn, nw->second, g.norm_eps, g.n_embd, F->head_x, F->head_xq, s);
+    if (lingd_ != nullptr && l1_ == g.n_layers) lingd_tap_token(l1_ - 1, state_, s);
     if (prism_on() && !prism_q8(F->head_x, g.n_embd, 1, F->head_xq, s)) { err = "prism: the head's input"; return false; }
     if (l1_ == g.n_layers && !fitq_dense_only()) abl_cap(g.n_layers, state_, 1, s);
     if (F->prof_on) F->mark("q35_head");
