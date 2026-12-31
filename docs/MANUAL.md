@@ -2657,7 +2657,7 @@ Ling-3.2-air; `STRATA_LING_MTP` does not apply. NVIDIA, one GPU. What was measur
 
 **FITQ 2.0 checkpoint (fork, experimental).** The fork also reads `BobClawblaw/Ling-3.3-flash-FITQ2-2.5bpw-dense4bpw`
 (171.82 GiB: dense `fq4`/`plain8` 4 bpw + 68 x 512 `fq2p5` experts). There is no setup flag yet: point `--glm-pack` at
-the snapshot's `pack/` (engine `7285a526` = `v1.3.330-63-g7285a526`; base numbers on `2a41f150`):
+the snapshot's `pack/` (engine `2793eccd` = `v1.3.330-65-g2793eccd`; base numbers on `2a41f150`):
 `build-linux/abyss --glm-pack <snapshot>/pack --max-context 262144 --prefill auto`, or the same in a `serve/server.py`
 config. Tested on an RTX 5090 + 184 GiB RAM with `STRATA_GLM_RAM_GB=176` and `STRATA_GLM_RAM_RESIDENT=1` (all 34,816
 experts in VRAM/pinned RAM, 157.87 GiB RAM tier, `disk 0.00`): decode 22.7 tok/s median (19.3-39.4), ABBA against
@@ -2669,8 +2669,13 @@ drafts, with an identical greedy answer when the CPU lane is off. Vision uses th
 `inclusionAI/Ling-3.3-flash-dspark` checkpoint can be loaded as an experimental opt-in with
 `STRATA_LING_DSPARK=<checkpoint dir>` (BF16 dense, Q8_0 routed experts, 6.77 GB VRAM; on this 32 GB host the target
 pool must shrink from `18.0` to `11.0`, and decode stays neutral/slightly slower than the default config because verify
-columns fetch their own RAM experts; greedy output with the CPU lane off matches the no-drafter run). Copy drafts remain
-the default; `STRATA_DS4_DSPARK_THR` (default 0.6) sets the draft confidence floor when DSpark is loaded.
+columns fetch their own RAM experts; greedy output with the CPU lane off matches the no-drafter run). `2793eccd` also
+reads FITQ 2.0 drafter folders (`fitq_manifest.json` + `model.safetensors`): `fq4` (JC1DA rev `50bd809e`, 3.27 GiB
+VRAM, pool 15.65 GB/50 slots, acceptance 76/70/85% prose/sampled/code, 16.11/16.42/11.87 tok/s) and a self-quantized
+`fq2p5` (2.15 GiB, pool 16.90 GB/54 slots, acceptance 68/66/84%, 15.56/16.88/11.74 tok/s); `fq4` is the better
+balance, `fq2p5` saves 1.1 GiB, and Q4_K/NVFP4 drafters are not worth it (same 4-bit footprint as fq4, no native
+loader). Copy drafts remain the default; `STRATA_DS4_DSPARK_THR` (default 0.6) sets the draft confidence floor when
+DSpark is loaded.
 Uniform code-7/rot-128 experts only; `STRATA_FITQ_PROMPT_M` (default 32) tunes the prompt block rows.
 Details: [FITQ 2.0](fitq2/README.md), [MODELS](MODELS.md#ling-33-flash-beta).
 
