@@ -2657,7 +2657,7 @@ Ling-3.2-air; `STRATA_LING_MTP` does not apply. NVIDIA, one GPU. What was measur
 
 **FITQ 2.0 checkpoint (fork, experimental).** The fork also reads `BobClawblaw/Ling-3.3-flash-FITQ2-2.5bpw-dense4bpw`
 (171.82 GiB: dense `fq4`/`plain8` 4 bpw + 68 x 512 `fq2p5` experts). There is no setup flag yet: point `--glm-pack` at
-the snapshot's `pack/` (engine `9b1c770f` = `v1.3.330-61-g9b1c770f`; base numbers on `2a41f150`):
+the snapshot's `pack/` (engine `7285a526` = `v1.3.330-63-g7285a526`; base numbers on `2a41f150`):
 `build-linux/abyss --glm-pack <snapshot>/pack --max-context 262144 --prefill auto`, or the same in a `serve/server.py`
 config. Tested on an RTX 5090 + 184 GiB RAM with `STRATA_GLM_RAM_GB=176` and `STRATA_GLM_RAM_RESIDENT=1` (all 34,816
 experts in VRAM/pinned RAM, 157.87 GiB RAM tier, `disk 0.00`): decode 22.7 tok/s median (19.3-39.4), ABBA against
@@ -2665,8 +2665,13 @@ IQ2_M 34.84 vs 32.30 tok/s at 512 context and 20.09 vs 22.63 at 2K context, pref
 MMA), 9 probes 8/9 as IQ2_M. Adaptive n-gram/copy drafts are enabled for Ling (`9b1c770f`; up to 5 drafts a window,
 verified on the token path): a 367-token verbatim copy took 14.7 s = 25.0 tok/s against 16.9 s = 21.7 tok/s without
 drafts, with an identical greedy answer when the CPU lane is off. Vision uses the standard
-`mmproj-Ling-3.3-flash-F16.gguf` on `abyss-vision`; there are no MTP/NextN weights in the pack and no learned DSpark
-drafter. Uniform code-7/rot-128 experts only; `STRATA_FITQ_PROMPT_M` (default 32) tunes the prompt block rows.
+`mmproj-Ling-3.3-flash-F16.gguf` on `abyss-vision`; there are no MTP/NextN weights in the pack. The official
+`inclusionAI/Ling-3.3-flash-dspark` checkpoint can be loaded as an experimental opt-in with
+`STRATA_LING_DSPARK=<checkpoint dir>` (BF16 dense, Q8_0 routed experts, 6.77 GB VRAM; on this 32 GB host the target
+pool must shrink from `18.0` to `11.0`, and decode stays neutral/slightly slower than the default config because verify
+columns fetch their own RAM experts; greedy output with the CPU lane off matches the no-drafter run). Copy drafts remain
+the default; `STRATA_DS4_DSPARK_THR` (default 0.6) sets the draft confidence floor when DSpark is loaded.
+Uniform code-7/rot-128 experts only; `STRATA_FITQ_PROMPT_M` (default 32) tunes the prompt block rows.
 Details: [FITQ 2.0](fitq2/README.md), [MODELS](MODELS.md#ling-33-flash-beta).
 
 ## GLM-5.4 (beta)
