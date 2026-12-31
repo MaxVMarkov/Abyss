@@ -2631,6 +2631,7 @@ bool Glm5Model::verify_part_ling(const std::vector<int32_t>& toks, int64_t p0, s
         for (int t = 0; t < T; ++t)   // R (+ the last FFN), x = rms(R) * attn_norm - a column as the token path
             gf::rms_q8(Rt(t), il == l0_ ? nullptr : V->ffn + (size_t) t * E, Ly.attn_norm, g.norm_eps, E,
                        V->x + (size_t) t * E, xq_t(t), s);
+        if (lingd_ != nullptr && il > l0_) lingd_tap_window(il - 1, V->R, (size_t) 2 * E, T, s);
         if (Ly.recr) {
             float* proj = V->q35_qkv + (size_t) li * TM * C;     // a column's q | k | v (C floats)
             float* fr = V->q35_rows + (size_t) li * TM * C;      // ... its f (DI floats a column)
@@ -2713,6 +2714,7 @@ bool Glm5Model::verify_part_ling(const std::vector<int32_t>& toks, int64_t p0, s
     for (int t = 0; t < T; ++t)
         gf::rms_q8(Rt(t), V->ffn + (size_t) t * E, nw->second, g.norm_eps, E, V->head_x + (size_t) t * E,
                    (uint8_t*) V->head_xq + (size_t) t * q8e, s);
+    if (lingd_ != nullptr && l1_ == g.n_layers) lingd_tap_window(l1_ - 1, V->R, (size_t) 2 * E, T, s);
     const WSlot& ow = ws_map_.at("output.weight");
     gf::MvJob o = {ow.q, V->head_xq, V->head_x, V->logits, nullptr, 1.0f, ow.type, E, g.n_vocab};
     if (ow.type == 0) o.w = ow.f32;

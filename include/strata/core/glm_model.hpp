@@ -1525,6 +1525,22 @@ public:
     bool dspark_commit(int64_t p0, int n, bool prompt, cudaStream_t s);
     void dspark_window(int64_t p0, int T);         // verify: its columns wait for spec_rewind's position
     void dspark_settle();                          // ... which commits the kept ones
+    // ---- Ling-3.3-flash official DSpark drafter (src/core/ling_dspark.cu, STRATA_LING_DSPARK=<checkpoint dir>)
+    void* lingd_ = nullptr;
+    bool lingd_load(std::string& err);
+    void lingd_destroy();
+    void lingd_reset();
+    void lingd_report() const;
+    size_t lingd_vram_bytes() const;
+    void lingd_tap_token(int il, const float* x, cudaStream_t s);
+    void lingd_tap_window(int il, const float* R, size_t stride, int T, cudaStream_t s);
+    void lingd_tap_prompt(int il, const float* R, size_t stride, int T, int64_t p0, cudaStream_t s);
+    bool lingd_prompt_commit(int64_t p0, int n, int T, const float* R, const float* ffn, cudaStream_t s,
+                             std::string& err);
+    bool lingd_commit(int64_t p0, int n, bool prompt, cudaStream_t s);
+    void lingd_window(int64_t p0, int T);
+    void lingd_settle();
+    bool lingd_draft(int32_t y, int32_t* drafts, float* conf, std::string& err);
     // ---- DFlash 2, Qwen3.8-Flash-Next's block drafter (src/core/dflash2.cu, STRATA_Q4X_DFLASH=<its GGUF>; the dense
     // qwen35's - Qwen3.8-27B - with STRATA_Q35_DFLASH): the same
     // hooks as DSpark's (dspark_settle / dspark_window / dspark_reset / dspark_draft call these when it is loaded)
@@ -1907,7 +1923,7 @@ public:
     /// token, window (the kept columns) and prompt chunk by itself.  dspark_draft(y): the block at position() with y,
     /// the pending token -> 5 drafts and their confidences (host; waits for the device).  dspark_upload: the expert
     /// cache's copies the last draft planned - after the window is queued, so they run under it.
-    bool dspark_ready() const { return dsp_ != nullptr || dfl_ != nullptr || inkd_ != nullptr || dfly_ != nullptr || chain_mtp_on(); }
+    bool dspark_ready() const { return dsp_ != nullptr || dfl_ != nullptr || inkd_ != nullptr || dfly_ != nullptr || lingd_ != nullptr || chain_mtp_on(); }
     bool dflash_on() const { return dfl_ != nullptr || dfly_ != nullptr; }   // DFlash2 (dflash2.cu): its walk applied the threshold
     // the dense qwen35 with both drafters (DFlash 2 and its NextN block): dspark_draft runs DFlash 2 while this is set,
     // the NextN chain otherwise (the decode picks a step's drafter by their measured rates)

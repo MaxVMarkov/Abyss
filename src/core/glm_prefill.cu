@@ -4578,7 +4578,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     // dumps consume these rows, so keep their full path. STRATA_GLM_PREFILL_TAIL_SKIP=0 is the A/B baseline.
     const char* tail_env = getenv("STRATA_GLM_PREFILL_TAIL_SKIP");
     const bool tail_skip = !prefill_logits && l0_ == 0 && l1_ == g.n_layers && split_next_ == nullptr && mtp_il_ < 0 && dsp_ == nullptr && q4d_ == nullptr && gigad_ == nullptr && ds32d_ == nullptr &&
-                           inkd_ == nullptr &&   // (Inkling's DSpark reads the last application's head rows)
+                           inkd_ == nullptr && lingd_ == nullptr &&   // (DSpark drafters read the last layer's output)
                            (cb_dir == nullptr || !cb_dir[0]) && (tail_env == nullptr || std::atoi(tail_env) != 0);
     const auto dump_row = [&](const std::string& name, const float* rows, int width, int row = -1) {
         if (cb_dir == nullptr || !cb_dir[0]) return;
@@ -5626,6 +5626,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             if (g.gl_hi > 0 && !ds32_loop_gate(ia, S->R, 4 * E, S->ffn, T, S->R + E, 4 * E, S->R + 2 * E, 4 * E, gated, err))
                 return false;
             q35::add_rms_rows(S->R, 4 * E, ia == l0_ || gated ? nullptr : S->ffn, Ly.attn_norm, g.norm_eps, T, E, S->x, S->x16, s);
+            if (lingd_ != nullptr && il > l0_) lingd_tap_prompt(il - 1, S->R, (size_t) 4 * E, T, p0, s);
             // (PrismML's Ternary Bonsai: the mixer's rotated input, x and x16 both - prism_path.cu)
             if (prism_l(il) && !prism_in(S->x, E, T, E, nullptr, S->x16, E, s)) { err = "prism: the mixer's input rows"; return false; }
             if (dfl_ != nullptr) dflash_capture(il, S->R, T, (size_t) 4 * E, true, s);   // DFlash 2's features (27B)
@@ -8479,6 +8480,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             if (!ink_prompt_ffn_out(ia, T, hy4_io(S, (size_t) S->T * E), err)) return false;
             S->mark("ink_out", s);
         }
+    }
+    if (lingd_ != nullptr && g.ling && kv_cut < 0) {
+        const int ncap = std::min(T, 2048);
+        if (!lingd_prompt_commit(p0 + T - ncap, ncap, T, S->R, S->ffn, s, err)) return false;
     }
     // the last layer's write half: R = post x ffn + comb . R (qwen35moe's plain residual has none: the NextN rows below
     // add the last FFN themselves - this update, run with the hyper-connections' unset post / comb, broke R and with it
