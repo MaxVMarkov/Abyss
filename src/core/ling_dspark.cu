@@ -6,6 +6,7 @@
 #include "glm_fast_state.hpp"
 #include "strata/core/glm_model.hpp"
 #include "strata/kernels/glm_fast.hpp"
+#include "strata/kernels/ling_fitq2_dense.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/qtypes.hpp"
 
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -52,25 +54,34 @@ struct alignas(16) PickPair {
     int pad1;
 };
 
+struct LdMat {
+    const void* w = nullptr;
+    int type = gf::kTypeBF16;
+};
+
 struct LdLayer {
     float *in_norm = nullptr, *post_norm = nullptr;   // F32 [H]
-    const void *q_a = nullptr, *q_b = nullptr, *kv_a = nullptr, *wk = nullptr, *wv = nullptr;
+    LdMat q_a, q_b, kv_a, g_proj, o_proj, router, sh_gate, sh_up, sh_down;
+    const void *wk = nullptr, *wv = nullptr;           // BF16 [heads][nope|v][kv_lora] for the absorbed MLA
     float *q_a_norm = nullptr, *kv_a_norm = nullptr;   // F32
-    const void *g_proj = nullptr, *o_proj = nullptr;   // BF16
-    const void *router = nullptr, *sh_gate = nullptr, *sh_up = nullptr, *sh_down = nullptr;
     float* expert_bias = nullptr;                      // device F32 [E]
     float bias_h[kExperts];
-    uint8_t* experts = nullptr;                        // [E][3][kMatQ8] Q8_0
-    const uint8_t* exp_gate(int e) const { return experts + (size_t) e * kExpertQ8; }
-    const uint8_t* exp_up(int e) const { return exp_gate(e) + kMatQ8; }
-    const uint8_t* exp_down(int e) const { return exp_gate(e) + 2 * kMatQ8; }
+    uint8_t* experts = nullptr;                        // [E][3][kMatQ8] Q8_0 (BF16 checkpoint mode)
+    LdMat eg[kExperts], eu[kExperts], ed[kExperts];    // routed experts (Q8_0 or FITQ)
+    const strata::kernels::fitq::DenseWeight* kv_b_fq = nullptr;   // FITQ kv_b_proj before the wk/wv decode
 };
 
 struct LingDSparkState {
     FILE* fp = nullptr;
     uint64_t base = 0;
     size_t vram = 0;
-    const void *target_proj = nullptr, *markov_w1 = nullptr, *markov_w2 = nullptr;
+    bool fq4 = false;
+    std::unique_ptr<strata::kernels::fitq::DenseWeight[]> fq_store;
+    int fq_n = 0, fq_cap = 0;
+    LdMat target_proj;
+    const void *markov_w1 = nullptr, *markov_w2 = nullptr;   // BF16 checkpoint mode
+    const strata::kernels::fitq::DenseWeight *markov_w1_fq = nullptr, *markov_w2_fq = nullptr;
+    float *W1_T = nullptr, *mvec = nullptr, *mkv_scores = nullptr;
     float *target_norm = nullptr, *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
     float conf_bias_h = 0.0f;
     float *inv_freq = nullptr;
@@ -344,6 +355,79 @@ __global__ void ld_gate_k(float* __restrict__ vn, const float* __restrict__ g, i
 
 __device__ __forceinline__ bool ld_better(float v, int id, float bv, int bi) {
     return (v > bv) || (v == bv && id < bi);
+}
+
+// FQ4 drafter helpers: decode kv_b_proj [16384,512] (W^T [512][16384]) into per-head wk/wv BF16,
+// gather a row of decoded W1^T [256][V], Markov argmax of W2*x + logits, and the FQ4 confidence head.
+__global__ void ld_kvb_split_k(const float* __restrict__ yt, uint16_t* __restrict__ wk, uint16_t* __restrict__ wv) {
+    const int j = blockIdx.x;
+    for (int n = threadIdx.x; n < kHeads * (kQkNope + kVDim); n += blockDim.x) {
+        const float v = yt[(size_t) j * (kHeads * (kQkNope + kVDim)) + n];
+        const int h = n >> 8, inner = n & 255;
+        if (inner < kQkNope)
+            wk[((size_t) h * kQkNope + inner) * kKvLora + j] = f32_bf16(v);
+        else
+            wv[((size_t) h * kVDim + (inner - kQkNope)) * kKvLora + j] = f32_bf16(v);
+    }
+}
+
+__global__ void ld_gather_k(const float* __restrict__ w1t, const int* __restrict__ seq, int step,
+                            float* __restrict__ out, int rank, int V) {
+    const int prev = seq[step];
+    for (int j = threadIdx.x; j < rank; j += blockDim.x) out[j] = w1t[(size_t) j * V + prev];
+}
+
+__global__ void __launch_bounds__(256) ld_argmax_add_k(const float* __restrict__ scores,
+                                                       const float* __restrict__ logits, int* __restrict__ out, int V) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = tid; i < V; i += 256) {
+        const float v = scores[i] + logits[i];
+        if (ld_better(v, i, bv, bi)) { bv = v; bi = i; }
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ld_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float rv = -INFINITY;
+        int ri = 0x7fffffff;
+#pragma unroll
+        for (int w = 0; w < 8; ++w)
+            if (ld_better(sv[w], si[w], rv, ri)) { rv = sv[w]; ri = si[w]; }
+        out[0] = ri;
+    }
+}
+
+__global__ void __launch_bounds__(256) ld_conf_fq_k(const float* __restrict__ xf, const float* __restrict__ w1t,
+                                                    const int* __restrict__ seq, const float* __restrict__ cw,
+                                                    float cb, float* __restrict__ out_conf, int hidden, int rank,
+                                                    int V, int steps) {
+    const int s = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (s >= steps) return;
+    __shared__ float wsum[8];
+    const float* hrow = xf + (size_t) s * hidden;
+    float acc = 0.0f;
+    for (int j = tid; j < hidden; j += 256) acc = fmaf(hrow[j], cw[j], acc);
+    const int prev = seq[s];
+    for (int j = tid; j < rank; j += 256) acc = fmaf(w1t[(size_t) j * V + prev], cw[hidden + j], acc);
+    acc = warp_sum(acc);
+    if (lane == 0) wsum[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = cb;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) tot += wsum[w];
+        const float p = isfinite(tot) ? fminf(fmaxf(1.0f / (1.0f + expf(-tot)), 0.001f), 0.999f) : 0.5f;
+        out_conf[s] = p;
+    }
 }
 
 __global__ void __launch_bounds__(256) ld_markov_top1_k(const float* __restrict__ logits,
@@ -679,6 +763,66 @@ void ld_route_row(const float* logits, const float* bias, int picks[kTopK], floa
     for (int k = 0; k < kTopK; ++k) wts[k] = (wts[k] / (sum + 1e-20f)) * kRoutedScale;
 }
 
+bool ld_dev_alloc(LingDSparkState* D, size_t bytes, void** out) {
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes != 0 ? bytes : 1) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    *out = p;
+    D->allocs.push_back(p);
+    D->vram += bytes;
+    return true;
+}
+
+bool ld_alloc_scratch(LingDSparkState* D, std::string& err) {
+    const auto alloc_dev = [&](size_t n, void** p) { return ld_dev_alloc(D, n, p); };
+    bool ok2 = true;
+    for (int li = 0; li < kL && ok2; ++li)
+        ok2 = alloc_dev((size_t) kRing * kKvW * sizeof(uint16_t), (void**) &D->ring[li]);
+    ok2 = ok2 && alloc_dev((size_t) 3 * kH * sizeof(uint16_t), (void**) &D->tok_taps);
+    ok2 = ok2 && alloc_dev((size_t) 8 * kTapW * sizeof(uint16_t), (void**) &D->win_taps);
+    ok2 = ok2 && alloc_dev((size_t) kWindow * kTapW * sizeof(uint16_t), (void**) &D->prompt_taps);
+    ok2 = ok2 && alloc_dev((size_t) kAbsorb * kTapW * sizeof(float), (void**) &D->tap_f32);
+    ok2 = ok2 && alloc_dev((size_t) kAbsorb * kH * sizeof(float), (void**) &D->fcx);
+    ok2 = ok2 && alloc_dev((size_t) kAbsorb * kH * sizeof(float), (void**) &D->hctx);
+    ok2 = ok2 && alloc_dev((size_t) kAbsorb * kKvW * sizeof(float), (void**) &D->kv_raw);
+    const auto af = [&](float** p, size_t n) { ok2 = ok2 && alloc_dev(n * sizeof(float), (void**) p); };
+    af(&D->x, (size_t) kB * kH);
+    af(&D->normed, (size_t) kB * kH);
+    af(&D->qa_in, (size_t) kB * kQLora);
+    af(&D->qr, (size_t) kB * kQLora);
+    af(&D->q_buf, (size_t) kB * kQDim);
+    af(&D->kv, (size_t) kB * kKvW);
+    af(&D->g_buf, (size_t) kB * kHeads);
+    af(&D->vn, (size_t) kB * kOutDim);
+    af(&D->o_buf, (size_t) kB * kH);
+    af(&D->moe_out, (size_t) kB * kH);
+    af(&D->xf, (size_t) kB * kH);
+    af(&D->mlog, (size_t) kB * kExperts);
+    af(&D->gate_tmp, (size_t) kB * kInter);
+    af(&D->up_tmp, (size_t) kB * kInter);
+    af(&D->act_tmp, (size_t) kB * kInter);
+    af(&D->down_tmp, (size_t) kH);
+    af(&D->qa, (size_t) kB * kHeads * kKvW);
+    af(&D->po, (size_t) kB * kHeads * kSplit * kKvLora);
+    af(&D->pm, (size_t) kB * kHeads * kSplit);
+    af(&D->pl, (size_t) kB * kHeads * kSplit);
+    af(&D->ol, (size_t) kB * kHeads * kKvLora);
+    af(&D->logits, (size_t) kB * kV);
+    af(&D->conf_dev, (size_t) kB);
+    ok2 = ok2 && alloc_dev((size_t) kB * (kH / 32) * 36, (void**) &D->normed_q8);
+    ok2 = ok2 && alloc_dev((size_t) (kInter / 32) * 36, (void**) &D->act_q8);
+    ok2 = ok2 && alloc_dev((size_t) (kB + 1) * sizeof(int), (void**) &D->seq_dev);
+    D->n_vocab_blks = (kV + 63) / 64;
+    ok2 = ok2 && alloc_dev((size_t) D->n_vocab_blks * sizeof(PickPair), (void**) &D->blk_pairs);
+    if (!ok2) {
+        err = "ling dspark: scratch allocation failed";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool Glm5Model::lingd_load(std::string& err) {
@@ -693,6 +837,13 @@ bool Glm5Model::lingd_load(std::string& err) {
     if (dir.size() > 15 && dir.substr(dir.size() - 15) == ".safetensors") {
         const size_t sl = dir.find_last_of("/\\");
         if (sl != std::string::npos) dir = dir.substr(0, sl);
+    }
+    {
+        FILE* mf = std::fopen((dir + "/fitq_manifest.json").c_str(), "rb");
+        if (mf != nullptr) {
+            std::fclose(mf);
+            return lingd_load_fq4(dir, err);
+        }
     }
     bool ok = false;
     const std::string cfg = read_file_text(dir + "/config.json", ok);
@@ -742,17 +893,7 @@ bool Glm5Model::lingd_load(std::string& err) {
     D->fp = f;
     D->base = 8 + hl;
     D->prof = std::getenv("STRATA_LING_DSPARK_PROF") != nullptr;
-    auto alloc_dev = [&](size_t bytes, void** out) -> bool {
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        *out = p;
-        D->allocs.push_back(p);
-        D->vram += bytes;
-        return true;
-    };
+    auto alloc_dev = [&](size_t bytes, void** out) -> bool { return ld_dev_alloc(D, bytes, out); };
     auto get = [&](const std::string& name, STen& t) -> bool {
         std::string e;
         if (!parse_sten(hdr, name, t, e)) {
@@ -816,7 +957,7 @@ bool Glm5Model::lingd_load(std::string& err) {
         *out = p;
         return true;
     };
-    if (!load_bf16_mat("target_proj.weight", (long long) kH * kTapW, &D->target_proj)) goto bad;
+    if (!load_bf16_mat("target_proj.weight", (long long) kH * kTapW, &D->target_proj.w)) goto bad;
     if (!load_f32_vec("target_norm.weight", kH, &D->target_norm)) goto bad;
     if (!load_f32_vec("final_layernorm.weight", kH, &D->final_norm)) goto bad;
     if (!load_bf16_mat("markov_head.markov_w1.weight", (long long) kV * kRank, &D->markov_w1)) goto bad;
@@ -838,19 +979,19 @@ bool Glm5Model::lingd_load(std::string& err) {
         const std::string lp = "layers." + std::to_string(li) + ".";
         if (!load_f32_vec(lp + "input_layernorm.weight", kH, &L.in_norm)) goto bad;
         if (!load_f32_vec(lp + "post_attention_layernorm.weight", kH, &L.post_norm)) goto bad;
-        if (!load_bf16_mat(lp + "attention.q_a_proj.weight", (long long) kQLora * kH, &L.q_a)) goto bad;
+        if (!load_bf16_mat(lp + "attention.q_a_proj.weight", (long long) kQLora * kH, &L.q_a.w)) goto bad;
         if (!load_f32_vec(lp + "attention.q_a_layernorm.weight", kQLora, &L.q_a_norm)) goto bad;
-        if (!load_bf16_mat(lp + "attention.q_b_proj.weight", (long long) kQDim * kQLora, &L.q_b)) goto bad;
-        if (!load_bf16_mat(lp + "attention.kv_a_proj_with_mqa.weight", (long long) kKvW * kH, &L.kv_a)) goto bad;
+        if (!load_bf16_mat(lp + "attention.q_b_proj.weight", (long long) kQDim * kQLora, &L.q_b.w)) goto bad;
+        if (!load_bf16_mat(lp + "attention.kv_a_proj_with_mqa.weight", (long long) kKvW * kH, &L.kv_a.w)) goto bad;
         if (!load_f32_vec(lp + "attention.kv_a_layernorm.weight", kKvLora, &L.kv_a_norm)) goto bad;
-        if (!load_bf16_mat(lp + "attention.g_proj.weight", (long long) kHeads * kH, &L.g_proj)) goto bad;
-        if (!load_bf16_mat(lp + "attention.dense.weight", (long long) kH * kOutDim, &L.o_proj)) goto bad;
-        if (!load_bf16_mat(lp + "mlp.gate.weight", (long long) kExperts * kH, &L.router)) goto bad;
+        if (!load_bf16_mat(lp + "attention.g_proj.weight", (long long) kHeads * kH, &L.g_proj.w)) goto bad;
+        if (!load_bf16_mat(lp + "attention.dense.weight", (long long) kH * kOutDim, &L.o_proj.w)) goto bad;
+        if (!load_bf16_mat(lp + "mlp.gate.weight", (long long) kExperts * kH, &L.router.w)) goto bad;
         if (!load_f32_vec(lp + "mlp.gate.expert_bias", kExperts, &L.expert_bias)) goto bad;
         cudaMemcpy(L.bias_h, L.expert_bias, sizeof L.bias_h, cudaMemcpyDeviceToHost);
-        if (!load_bf16_mat(lp + "mlp.shared_experts.gate_proj.weight", (long long) kShared * kH, &L.sh_gate)) goto bad;
-        if (!load_bf16_mat(lp + "mlp.shared_experts.up_proj.weight", (long long) kShared * kH, &L.sh_up)) goto bad;
-        if (!load_bf16_mat(lp + "mlp.shared_experts.down_proj.weight", (long long) kH * kShared, &L.sh_down)) goto bad;
+        if (!load_bf16_mat(lp + "mlp.shared_experts.gate_proj.weight", (long long) kShared * kH, &L.sh_gate.w)) goto bad;
+        if (!load_bf16_mat(lp + "mlp.shared_experts.up_proj.weight", (long long) kShared * kH, &L.sh_up.w)) goto bad;
+        if (!load_bf16_mat(lp + "mlp.shared_experts.down_proj.weight", (long long) kH * kShared, &L.sh_down.w)) goto bad;
         // absorb: kv_b_proj [heads][nope | v][kv_lora] -> wk [heads][nope][lw], wv [heads][v][lw]
         {
             STen t;
@@ -915,55 +1056,13 @@ bool Glm5Model::lingd_load(std::string& err) {
                         goto bad;
                     }
                 }
+                L.eg[e] = {dst, 8};
+                L.eu[e] = {dst + kMatQ8, 8};
+                L.ed[e] = {dst + 2 * kMatQ8, 8};
             }
         }
     }
-    // scratch: rings, taps, commit rows, block draft
-    {
-        bool ok2 = true;
-        for (int li = 0; li < kL && ok2; ++li)
-            ok2 = alloc_dev((size_t) kRing * kKvW * sizeof(uint16_t), (void**) &D->ring[li]);
-        ok2 = ok2 && alloc_dev((size_t) 3 * kH * sizeof(uint16_t), (void**) &D->tok_taps);
-        ok2 = ok2 && alloc_dev((size_t) 8 * kTapW * sizeof(uint16_t), (void**) &D->win_taps);
-        ok2 = ok2 && alloc_dev((size_t) kWindow * kTapW * sizeof(uint16_t), (void**) &D->prompt_taps);
-        ok2 = ok2 && alloc_dev((size_t) kAbsorb * kTapW * sizeof(float), (void**) &D->tap_f32);
-        ok2 = ok2 && alloc_dev((size_t) kAbsorb * kH * sizeof(float), (void**) &D->fcx);
-        ok2 = ok2 && alloc_dev((size_t) kAbsorb * kH * sizeof(float), (void**) &D->hctx);
-        ok2 = ok2 && alloc_dev((size_t) kAbsorb * kKvW * sizeof(float), (void**) &D->kv_raw);
-        const auto af = [&](float** p, size_t n) { ok2 = ok2 && alloc_dev(n * sizeof(float), (void**) p); };
-        af(&D->x, (size_t) kB * kH);
-        af(&D->normed, (size_t) kB * kH);
-        af(&D->qa_in, (size_t) kB * kQLora);
-        af(&D->qr, (size_t) kB * kQLora);
-        af(&D->q_buf, (size_t) kB * kQDim);
-        af(&D->kv, (size_t) kB * kKvW);
-        af(&D->g_buf, (size_t) kB * kHeads);
-        af(&D->vn, (size_t) kB * kOutDim);
-        af(&D->o_buf, (size_t) kB * kH);
-        af(&D->moe_out, (size_t) kB * kH);
-        af(&D->xf, (size_t) kB * kH);
-        af(&D->mlog, (size_t) kB * kExperts);
-        af(&D->gate_tmp, (size_t) kB * kInter);
-        af(&D->up_tmp, (size_t) kB * kInter);
-        af(&D->act_tmp, (size_t) kB * kInter);
-        af(&D->down_tmp, (size_t) kH);
-        af(&D->qa, (size_t) kB * kHeads * kKvW);
-        af(&D->po, (size_t) kB * kHeads * kSplit * kKvLora);
-        af(&D->pm, (size_t) kB * kHeads * kSplit);
-        af(&D->pl, (size_t) kB * kHeads * kSplit);
-        af(&D->ol, (size_t) kB * kHeads * kKvLora);
-        af(&D->logits, (size_t) kB * kV);
-        af(&D->conf_dev, (size_t) kB);
-        ok2 = ok2 && alloc_dev((size_t) kB * (kH / 32) * 36, (void**) &D->normed_q8);
-        ok2 = ok2 && alloc_dev((size_t) (kInter / 32) * 36, (void**) &D->act_q8);
-        ok2 = ok2 && alloc_dev((size_t) (kB + 1) * sizeof(int), (void**) &D->seq_dev);
-        D->n_vocab_blks = (kV + 63) / 64;
-        ok2 = ok2 && alloc_dev((size_t) D->n_vocab_blks * sizeof(PickPair), (void**) &D->blk_pairs);
-        if (!ok2) {
-            err = "ling dspark: scratch allocation failed";
-            goto bad;
-        }
-    }
+    if (!ld_alloc_scratch(D, err)) goto bad;
     lingd_ = D;
     std::fprintf(stderr, "ling dspark: %s loaded (%.2f GB VRAM; dense BF16, 384 experts Q8_0; window %d, ring %d)\n",
                  dir.c_str(), (double) D->vram / 1073741824.0, kWindow, kRing);
@@ -977,6 +1076,364 @@ bad:
         err = keep.empty() ? "ling dspark: load failed" : keep;
     }
     return false;
+}
+
+bool Glm5Model::lingd_load_fq4(const std::string& dir, std::string& err) {
+    if (!g_.ling || !g_.ling_csa || g_.n_embd != kH || g_.n_vocab != kV || g_.n_layers != 72) {
+        err = "ling dspark fq4: only Ling-3.3-flash (hidden 4096, vocab 157184, 72 layers) is supported";
+        return false;
+    }
+    if (lingd_ != nullptr) return true;
+    bool ok = false;
+    const std::string man = read_file_text(dir + "/fitq_manifest.json", ok);
+    if (!ok) {
+        err = "ling dspark fq4: cannot read " + dir + "/fitq_manifest.json";
+        return false;
+    }
+    std::string ns;
+    ns.reserve(man.size() + 1);
+    for (char c : man)
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t') ns += c;
+    auto has = [&](const char* x) { return ns.find(x) != std::string::npos; };
+    static const char* need[] = {
+        "\"format\":\"FITQ\"", "\"version\":2", "\"tile_order\":\"input_major\"",
+        "\"effort\":\"1x\"", "\"had_block_in\":128", "\"rht\":true", "LingV3ForCausalLMDSparkMLA",
+        "\"block_size\":5", "\"mask_token_id\":156894", "\"target_layer_ids\":[55,63,71]",
+        "\"num_hidden_layers\":3", "\"num_target_layers\":72", "\"num_experts\":128",
+        "\"num_experts_per_tok\":4", "\"markov_rank\":256", "\"q_lora_rank\":1536", "\"kv_lora_rank\":512",
+        "\"num_attention_heads\":64"};
+    for (const char* x : need)
+        if (!has(x)) {
+            err = std::string("ling dspark fq4: manifest is not the expected Ling DSpark fq4 checkpoint (") + x + ")";
+            return false;
+        }
+    const auto count_sub = [&](const char* sub) {
+        size_t c = 0, at = 0;
+        const size_t n = std::strlen(sub);
+        while ((at = ns.find(sub, at)) != std::string::npos) {
+            ++c;
+            at += n;
+        }
+        return c;
+    };
+    int fcode = 0;
+    std::string flabel;
+    if (has("\"linear\":\"fq2p5\"") && count_sub("\"code\":\"fq2p5\"") >= 1179) {
+        fcode = 7;
+        flabel = "fq2p5";
+    } else if (has("\"linear\":\"fq4\"") && count_sub("\"code\":\"fq4\"") >= 1179) {
+        fcode = 10;
+        flabel = "fq4";
+    } else {
+        err = "ling dspark fitq: manifest linear code is not uniform fq2p5 or fq4";
+        return false;
+    }
+    float funit = 0.0f;
+    {
+        const size_t up = ns.find("\"unit\":");
+        if (up == std::string::npos) {
+            err = "ling dspark fitq: manifest has no unit";
+            return false;
+        }
+        const size_t u0 = up + 7;
+        size_t u1 = u0;
+        while (u1 < ns.size() && ns[u1] != ',' && ns[u1] != '}') ++u1;
+        const std::string ustr = ns.substr(u0, u1 - u0);
+        funit = (float) std::strtod(ustr.c_str(), nullptr);
+        if (!(funit > 0.0f) || !std::isfinite(funit) || count_sub(("\"unit\":" + ustr).c_str()) < 1179) {
+            err = "ling dspark fitq: manifest unit entries are not uniform";
+            return false;
+        }
+    }
+    static const char* per_tensor[] = {"\"rot_in\":128", "\"rot_out\":1",
+                                       "\"tile_order\":\"input_major\"", "\"sign_in\":\"DRAFT.in."};
+    for (const char* x : per_tensor)
+        if (count_sub(x) < 1179) {
+            err = std::string("ling dspark fitq: manifest entries are not uniform in ") + x;
+            return false;
+        }
+    const std::string path = dir + "/model.safetensors";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        err = "ling dspark fq4: cannot open " + path;
+        return false;
+    }
+    uint8_t hlen[8];
+    if (std::fread(hlen, 1, 8, f) != 8) {
+        std::fclose(f);
+        err = "ling dspark fq4: header read failed";
+        return false;
+    }
+    uint64_t hl = 0;
+    for (int i = 7; i >= 0; --i) hl = (hl << 8) | hlen[i];
+    if (hl == 0 || hl > (64ull << 20)) {
+        std::fclose(f);
+        err = "ling dspark fq4: bad safetensors header size";
+        return false;
+    }
+    std::string hdr((size_t) hl, '\0');
+    if (std::fread(&hdr[0], 1, (size_t) hl, f) != (size_t) hl) {
+        std::fclose(f);
+        err = "ling dspark fq4: header read failed";
+        return false;
+    }
+    if (fseeko(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        err = "ling dspark fq4: file seek failed";
+        return false;
+    }
+    const uint64_t file_size = (uint64_t) ftello(f);
+    const uint64_t data_off = 8 + hl;
+    if (file_size <= data_off + (1ull << 30)) {
+        std::fclose(f);
+        err = "ling dspark fq4: model.safetensors is too small";
+        return false;
+    }
+    const uint64_t data_size = file_size - data_off;
+    if (!has(("\"bytes\":" + std::to_string((unsigned long long) file_size)).c_str()) ||
+        !has(("\"data_offset\":" + std::to_string((unsigned long long) data_off)).c_str())) {
+        std::fclose(f);
+        err = "ling dspark fq4: safetensors layout disagrees with fitq_manifest.json";
+        return false;
+    }
+    struct TmpBuf {
+        void* p = nullptr;
+        ~TmpBuf() {
+            if (p != nullptr) cudaFree(p);
+        }
+        bool alloc(size_t n) {
+            if (cudaMalloc(&p, n) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            return true;
+        }
+    };
+    auto* D = new LingDSparkState();
+    D->fp = f;
+    D->base = data_off;
+    D->fq4 = true;
+    D->prof = std::getenv("STRATA_LING_DSPARK_PROF") != nullptr;
+    D->fq_store = std::make_unique<strata::kernels::fitq::DenseWeight[]>(1179);
+    D->fq_cap = 1179;
+    D->fq_n = 0;
+    const auto fail = [&](const std::string& why) -> bool {
+        err = why;
+        return false;
+    };
+    const auto load_impl = [&]() -> bool {
+        namespace fq = strata::kernels::fitq;
+        void* arena = nullptr;
+        if (!ld_dev_alloc(D, (size_t) data_size, &arena)) return fail("ling dspark fq4: out of VRAM for the weights");
+        std::vector<uint8_t> iobuf((size_t) (16 << 20));
+        for (uint64_t off = 0; off < data_size;) {
+            const size_t chunk = (size_t) std::min<uint64_t>(iobuf.size(), data_size - off);
+            if (fseeko(f, (off_t) (data_off + off), SEEK_SET) != 0 ||
+                std::fread(iobuf.data(), 1, chunk, f) != chunk)
+                return fail("ling dspark fq4: model.safetensors read failed");
+            if (cudaMemcpy((uint8_t*) arena + off, iobuf.data(), chunk, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaGetLastError();
+                return fail("ling dspark fq4: model.safetensors upload failed");
+            }
+            off += chunk;
+        }
+        const auto get_t = [&](const std::string& name, STen& t) -> bool {
+            std::string e;
+            if (!parse_sten(hdr, name, t, e)) return fail(e);
+            if (t.end < t.off || t.off > data_size || t.end > data_size)
+                return fail("ling dspark fq4: tensor out of range: " + name);
+            return true;
+        };
+        const auto dev_ptr = [&](const std::string& name, const char* dtype, long long nelem,
+                                 const uint8_t** out) -> bool {
+            STen t;
+            if (!get_t(name, t)) return false;
+            if (t.dtype != dtype || shape_numel(t) != nelem)
+                return fail("ling dspark fq4: tensor " + name + " has the wrong dtype or shape");
+            *out = (const uint8_t*) arena + t.off;
+            return true;
+        };
+        const auto exact_f32 = [&](const std::string& name, long long n, float** out) -> bool {
+            STen t;
+            if (!get_t(name, t)) return false;
+            if (shape_numel(t) != n || (t.dtype != "BF16" && t.dtype != "F32"))
+                return fail("ling dspark fq4: exact tensor " + name + " has the wrong dtype or shape");
+            const size_t nb = (size_t) (t.end - t.off);
+            std::vector<uint8_t> raw(nb);
+            if (cudaMemcpy(raw.data(), (const uint8_t*) arena + t.off, nb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaGetLastError();
+                return fail("ling dspark fq4: exact tensor copy failed: " + name);
+            }
+            std::vector<float> h((size_t) n);
+            if (t.dtype == "BF16")
+                ld_bf16_to_f32_host(raw.data(), h.data(), (size_t) n);
+            else
+                std::memcpy(h.data(), raw.data(), std::min(nb, h.size() * 4));
+            float* p = nullptr;
+            if (!ld_dev_alloc(D, h.size() * 4, (void**) &p)) return fail("ling dspark fq4: out of VRAM at " + name);
+            if (cudaMemcpy(p, h.data(), h.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaGetLastError();
+                return fail("ling dspark fq4: upload failed: " + name);
+            }
+            *out = p;
+            return true;
+        };
+        const long long tile_words = fcode == 7 ? 20 : 32;
+        const auto add_fq = [&](const std::string& name, int n, int k, fq::DenseWeight** out) -> bool {
+            if (D->fq_n >= D->fq_cap) return fail("ling dspark fitq: too many FITQ matrices");
+            const uint8_t *sw = nullptr, *ss = nullptr, *si = nullptr;
+            if (!dev_ptr(name + ".streams", "U32", (long long) (k / 16) * (n / 16) * tile_words, &sw)) return false;
+            if (!dev_ptr(name + ".s_row", "F32", n, &ss)) return false;
+            if (name.size() <= 7 || name.substr(name.size() - 7) != ".weight")
+                return fail("ling dspark fq4: unexpected weight name " + name);
+            const std::string sname = "DRAFT.in." + name.substr(0, name.size() - 7) + ".signs";
+            if (!dev_ptr(sname, "U32", (k + 31) / 32, &si)) return false;
+            fq::DenseWeight& dw = D->fq_store[D->fq_n++];
+            dw.w = sw;
+            dw.s_row = (const float*) ss;
+            dw.out_signs = nullptr;
+            dw.sign_in = (const uint32_t*) si;
+            dw.unit = funit;
+            dw.code = fcode;
+            dw.rot_in = 128;
+            dw.rot_out = 1;
+            dw.n = n;
+            dw.k = k;
+            *out = &dw;
+            return true;
+        };
+        fq::DenseWeight* dw = nullptr;
+        if (!add_fq("dspark.target_proj.weight", kH, kTapW, &dw)) return false;
+        D->target_proj = {dw, fq::kTypeFITQ};
+        if (!exact_f32("dspark.target_norm.weight", kH, &D->target_norm)) return false;
+        if (!exact_f32("dspark.final_layernorm.weight", kH, &D->final_norm)) return false;
+        if (!add_fq("dspark.markov_head.markov_w1.weight", kV, kRank, &dw)) return false;
+        D->markov_w1_fq = dw;
+        if (!add_fq("dspark.markov_head.markov_w2.weight", kV, kRank, &dw)) return false;
+        D->markov_w2_fq = dw;
+        if (!exact_f32("dspark.confidence_head.proj.weight", kH + kRank, &D->conf_w)) return false;
+        {
+            float* cb = nullptr;
+            if (!exact_f32("dspark.confidence_head.proj.bias", 1, &cb)) return false;
+            cudaMemcpy(&D->conf_bias_h, cb, sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        {
+            float inv[32];
+            for (int i = 0; i < 32; ++i) inv[i] = (float) std::pow(20000000.0, -2.0 * (double) i / 64.0);
+            if (!ld_dev_alloc(D, sizeof inv, (void**) &D->inv_freq)) return fail("ling dspark fq4: inv_freq");
+            cudaMemcpy(D->inv_freq, inv, sizeof inv, cudaMemcpyHostToDevice);
+        }
+        for (int li = 0; li < kL; ++li) {
+            LdLayer& L = D->L[li];
+            const std::string lp = "dspark.layers." + std::to_string(li) + ".";
+            if (!exact_f32(lp + "input_layernorm.weight", kH, &L.in_norm)) return false;
+            if (!exact_f32(lp + "post_attention_layernorm.weight", kH, &L.post_norm)) return false;
+            if (!add_fq(lp + "attention.q_a_proj.weight", kQLora, kH, &dw)) return false;
+            L.q_a = {dw, fq::kTypeFITQ};
+            if (!exact_f32(lp + "attention.q_a_layernorm.weight", kQLora, &L.q_a_norm)) return false;
+            if (!add_fq(lp + "attention.q_b_proj.weight", kQDim, kQLora, &dw)) return false;
+            L.q_b = {dw, fq::kTypeFITQ};
+            if (!add_fq(lp + "attention.kv_a_proj_with_mqa.weight", kKvW, kH, &dw)) return false;
+            L.kv_a = {dw, fq::kTypeFITQ};
+            if (!exact_f32(lp + "attention.kv_a_layernorm.weight", kKvLora, &L.kv_a_norm)) return false;
+            if (!add_fq(lp + "attention.kv_b_proj.weight", kHeads * (kQkNope + kVDim), kKvLora, &dw)) return false;
+            L.kv_b_fq = dw;
+            {
+                const uint8_t* gp = nullptr;
+                if (!dev_ptr(lp + "attention.g_proj.weight", "BF16", (long long) kHeads * kH, &gp)) return false;
+                L.g_proj = {gp, gf::kTypeBF16};
+            }
+            if (!add_fq(lp + "attention.dense.weight", kH, kOutDim, &dw)) return false;
+            L.o_proj = {dw, fq::kTypeFITQ};
+            {
+                const uint8_t* rp = nullptr;
+                if (!dev_ptr(lp + "mlp.gate.weight", "BF16", (long long) kExperts * kH, &rp)) return false;
+                L.router = {rp, gf::kTypeBF16};
+            }
+            {
+                const uint8_t* eb = nullptr;
+                if (!dev_ptr(lp + "mlp.gate.expert_bias", "F32", kExperts, &eb)) return false;
+                L.expert_bias = (float*) eb;
+                cudaMemcpy(L.bias_h, eb, sizeof L.bias_h, cudaMemcpyDeviceToHost);
+            }
+            if (!add_fq(lp + "mlp.shared_experts.gate_proj.weight", kShared, kH, &dw)) return false;
+            L.sh_gate = {dw, fq::kTypeFITQ};
+            if (!add_fq(lp + "mlp.shared_experts.up_proj.weight", kShared, kH, &dw)) return false;
+            L.sh_up = {dw, fq::kTypeFITQ};
+            if (!add_fq(lp + "mlp.shared_experts.down_proj.weight", kH, kShared, &dw)) return false;
+            L.sh_down = {dw, fq::kTypeFITQ};
+            for (int e = 0; e < kExperts; ++e) {
+                const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+                if (!add_fq(ep + "gate_proj.weight", kInter, kH, &dw)) return false;
+                L.eg[e] = {dw, fq::kTypeFITQ};
+                if (!add_fq(ep + "up_proj.weight", kInter, kH, &dw)) return false;
+                L.eu[e] = {dw, fq::kTypeFITQ};
+                if (!add_fq(ep + "down_proj.weight", kH, kInter, &dw)) return false;
+                L.ed[e] = {dw, fq::kTypeFITQ};
+            }
+        }
+        if (D->fq_n != 1179) return fail("ling dspark fq4: expected 1179 packed matrices, got " + std::to_string(D->fq_n));
+        if (!fq::prepare(256, kTapW, kV)) return fail("ling dspark fq4: the FITQ dense scratch did not allocate");
+        {
+            // kv_b_proj [16384, 512] -> per-head wk / wv BF16 via the identity input (the FITQ decoder itself).
+            TmpBuf x512, y512;
+            if (!x512.alloc((size_t) 512 * 512 * 4) || !y512.alloc((size_t) 512 * 16384 * 4))
+                return fail("ling dspark fq4: out of VRAM for the kv_b decode");
+            std::vector<float> hx((size_t) 512 * 512, 0.0f);
+            for (int i = 0; i < 512; ++i) hx[(size_t) i * 512 + i] = 1.0f;
+            if (cudaMemcpy(x512.p, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaGetLastError();
+                return fail("ling dspark fq4: kv_b identity upload failed");
+            }
+            for (int li = 0; li < kL; ++li) {
+                if (!fq::dense_run(*D->L[li].kv_b_fq, x512.p, 512, 512, (float*) y512.p, 16384, 1.0f, nullptr,
+                                   fq::Input::F32, 0))
+                    return fail("ling dspark fq4: kv_b decode failed");
+                void *pw = nullptr, *pv = nullptr;
+                if (!ld_dev_alloc(D, (size_t) kHeads * kQkNope * kKvLora * 2, &pw) ||
+                    !ld_dev_alloc(D, (size_t) kHeads * kVDim * kKvLora * 2, &pv))
+                    return fail("ling dspark fq4: out of VRAM for wk/wv");
+                D->L[li].wk = pw;
+                D->L[li].wv = pv;
+                ld_kvb_split_k<<<512, 256, 0, 0>>>((const float*) y512.p, (uint16_t*) pw, (uint16_t*) pv);
+                if (cudaGetLastError() != cudaSuccess)
+                    return fail("ling dspark fq4: kv_b split kernel failed");
+            }
+            if (cudaStreamSynchronize(0) != cudaSuccess)
+                return fail("ling dspark fq4: kv_b decode sync failed");
+        }
+        {
+            TmpBuf x256;
+            if (!x256.alloc((size_t) kRank * kRank * 4)) return fail("ling dspark fq4: out of VRAM for the W1 decode");
+            std::vector<float> hx((size_t) kRank * kRank, 0.0f);
+            for (int i = 0; i < kRank; ++i) hx[(size_t) i * kRank + i] = 1.0f;
+            if (cudaMemcpy(x256.p, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaGetLastError();
+                return fail("ling dspark fq4: W1 identity upload failed");
+            }
+            if (!ld_dev_alloc(D, (size_t) kRank * kV * 4, (void**) &D->W1_T))
+                return fail("ling dspark fq4: out of VRAM for the decoded markov_w1");
+            if (!fq::dense_run(*D->markov_w1_fq, x256.p, kRank, kRank, D->W1_T, kV, 1.0f, nullptr, fq::Input::F32, 0))
+                return fail("ling dspark fq4: markov_w1 decode failed");
+            if (cudaStreamSynchronize(0) != cudaSuccess) return fail("ling dspark fq4: markov_w1 decode sync failed");
+            if (!ld_dev_alloc(D, (size_t) kRank * 4, (void**) &D->mvec) ||
+                !ld_dev_alloc(D, (size_t) kV * 4, (void**) &D->mkv_scores))
+                return fail("ling dspark fq4: out of VRAM for the markov scratch");
+        }
+        if (!ld_alloc_scratch(D, err)) return false;
+        return true;
+    };
+    if (!load_impl()) {
+        const std::string keep = err;
+        lingd_ = D;
+        lingd_destroy();
+        err = keep.empty() ? "ling dspark fq4: load failed" : keep;
+        return false;
+    }
+    lingd_ = D;
+    std::fprintf(stderr, "ling dspark: %s loaded (%.2f GB VRAM; FITQ2 %s dense + experts, 1179 matrices; window %d, ring %d)\n",
+                 dir.c_str(), (double) D->vram / 1073741824.0, flabel.c_str(), kWindow, kRing);
+    return true;
 }
 
 void Glm5Model::lingd_destroy() {
@@ -1067,11 +1524,11 @@ static bool ld_commit_rows(Glm5Model* m, LingDSparkState* D, int64_t p0, int n, 
         const int64_t total = (int64_t) rows * kTapW;
         ld_bf16_to_f32_k<<<(unsigned) std::min<long long>(256, (total + 255) / 256), 256, 0, s>>>(
             taps + (size_t) off * kTapW, D->tap_f32, total);
-        gf::MvJob j = {D->target_proj, nullptr, D->tap_f32, D->fcx, nullptr, 1.0f, gf::kTypeBF16, kTapW, kH};
+        gf::MvJob j = {D->target_proj.w, nullptr, D->tap_f32, D->fcx, nullptr, 1.0f, D->target_proj.type, kTapW, kH};
         if (!gf::mvn(&j, 1, rows, s)) return false;
         ld_rmsnorm_k<<<rows, 256, 0, s>>>(D->fcx, D->target_norm, D->hctx, rows, kH, kEps);
         for (int li = 0; li < kL; ++li) {
-            gf::MvJob jk = {D->L[li].kv_a, nullptr, D->hctx, D->kv_raw, nullptr, 1.0f, gf::kTypeBF16, kH, kKvW};
+            gf::MvJob jk = {D->L[li].kv_a.w, nullptr, D->hctx, D->kv_raw, nullptr, 1.0f, D->L[li].kv_a.type, kH, kKvW};
             if (!gf::mvn(&jk, 1, rows, s)) return false;
             ld_kv_ring_k<<<rows, 256, 0, s>>>(D->kv_raw, D->L[li].kv_a_norm, D->inv_freq, rows, p0 + off,
                                               D->ring[li], kRing);
@@ -1141,13 +1598,13 @@ bool Glm5Model::lingd_draft(int32_t y, int32_t* drafts, float* conf, std::string
         const LdLayer& L = D->L[li];
         ld_rmsnorm_k<<<kB, 256, 0, s>>>(D->x, L.in_norm, D->normed, kB, kH, kEps);
         gf::MvJob j[3] = {
-            {L.q_a, nullptr, D->normed, D->qa_in, nullptr, 1.0f, gf::kTypeBF16, kH, kQLora},
-            {L.kv_a, nullptr, D->normed, D->kv, nullptr, 1.0f, gf::kTypeBF16, kH, kKvW},
-            {L.g_proj, nullptr, D->normed, D->g_buf, nullptr, 1.0f, gf::kTypeBF16, kH, kHeads},
+            {L.q_a.w, nullptr, D->normed, D->qa_in, nullptr, 1.0f, L.q_a.type, kH, kQLora},
+            {L.kv_a.w, nullptr, D->normed, D->kv, nullptr, 1.0f, L.kv_a.type, kH, kKvW},
+            {L.g_proj.w, nullptr, D->normed, D->g_buf, nullptr, 1.0f, L.g_proj.type, kH, kHeads},
         };
         if (!gf::mvn(j, 3, kB, s)) { err = "ling dspark: q_a/kv_a/g"; return false; }
         ld_rmsnorm_k<<<kB, 256, 0, s>>>(D->qa_in, L.q_a_norm, D->qr, kB, kQLora, kEps);
-        gf::MvJob jb = {L.q_b, nullptr, D->qr, D->q_buf, nullptr, 1.0f, gf::kTypeBF16, kQLora, kQDim};
+        gf::MvJob jb = {L.q_b.w, nullptr, D->qr, D->q_buf, nullptr, 1.0f, L.q_b.type, kQLora, kQDim};
         if (!gf::mvn(&jb, 1, kB, s)) { err = "ling dspark: q_b"; return false; }
         ld_kv_ring_k<<<kB, 256, 0, s>>>(D->kv, L.kv_a_norm, D->inv_freq, kB, anchor, D->ring[li], kRing);
         ld_absorb_k<<<kHeads, 512, 0, s>>>(D->q_buf, (const uint16_t*) L.wk, D->qa, kB, kHeads);
@@ -1158,11 +1615,11 @@ bool Glm5Model::lingd_draft(int32_t y, int32_t* drafts, float* conf, std::string
         ld_mla_merge_k<<<dim3(kHeads, kB), 256, 0, s>>>(D->po, D->pm, D->pl, D->ol, kB, kHeads, kSplit);
         ld_expand_k<<<kHeads, 256, 0, s>>>(D->ol, (const uint16_t*) L.wv, D->vn, kB, kHeads);
         ld_gate_k<<<dim3(kB, kHeads), kVDim, 0, s>>>(D->vn, D->g_buf, kB, kHeads, kVDim);
-        gf::MvJob jo = {L.o_proj, nullptr, D->vn, D->o_buf, nullptr, 1.0f, gf::kTypeBF16, kOutDim, kH};
+        gf::MvJob jo = {L.o_proj.w, nullptr, D->vn, D->o_buf, nullptr, 1.0f, L.o_proj.type, kOutDim, kH};
         if (!gf::mvn(&jo, 1, kB, s)) { err = "ling dspark: attention dense"; return false; }
         ld_add_rows_k<<<(unsigned) ((kB * kH + 255) / 256), 256, 0, s>>>(D->x, D->o_buf, (int64_t) kB * kH);
         ld_rmsnorm_k<<<kB, 256, 0, s>>>(D->x, L.post_norm, D->normed, kB, kH, kEps);
-        gf::MvJob jr = {L.router, nullptr, D->normed, D->mlog, nullptr, 1.0f, gf::kTypeBF16, kH, kExperts};
+        gf::MvJob jr = {L.router.w, nullptr, D->normed, D->mlog, nullptr, 1.0f, L.router.type, kH, kExperts};
         if (!gf::mvn(&jr, 1, kB, s)) { err = "ling dspark: router"; return false; }
         if (cudaStreamSynchronize(s) != cudaSuccess) { err = "ling dspark: router sync"; return false; }
         float mlog_h[kB * kExperts];
@@ -1170,34 +1627,34 @@ bool Glm5Model::lingd_draft(int32_t y, int32_t* drafts, float* conf, std::string
         int picks[kB][kTopK];
         float wts[kB][kTopK];
         for (int r = 0; r < kB; ++r) ld_route_row(mlog_h + r * kExperts, L.bias_h, picks[r], wts[r]);
-        gf::quantize_q8_1(D->normed, D->normed_q8, kB * kH, s);
+        if (!D->fq4) gf::quantize_q8_1(D->normed, D->normed_q8, kB * kH, s);
         // shared expert
         gf::MvJob js[2] = {
-            {L.sh_gate, nullptr, D->normed, D->gate_tmp, nullptr, 1.0f, gf::kTypeBF16, kH, kShared},
-            {L.sh_up, nullptr, D->normed, D->up_tmp, nullptr, 1.0f, gf::kTypeBF16, kH, kShared},
+            {L.sh_gate.w, nullptr, D->normed, D->gate_tmp, nullptr, 1.0f, L.sh_gate.type, kH, kShared},
+            {L.sh_up.w, nullptr, D->normed, D->up_tmp, nullptr, 1.0f, L.sh_up.type, kH, kShared},
         };
         if (!gf::mvn(js, 2, kB, s)) { err = "ling dspark: shared gate/up"; return false; }
         ld_swiglu_k<<<(unsigned) ((kB * kShared + 255) / 256), 256, 0, s>>>(D->gate_tmp, D->up_tmp, D->act_tmp,
                                                                            kB * kShared);
-        gf::MvJob jsd = {L.sh_down, nullptr, D->act_tmp, D->moe_out, nullptr, 1.0f, gf::kTypeBF16, kShared, kH};
+        gf::MvJob jsd = {L.sh_down.w, nullptr, D->act_tmp, D->moe_out, nullptr, 1.0f, L.sh_down.type, kShared, kH};
         if (!gf::mvn(&jsd, 1, kB, s)) { err = "ling dspark: shared down"; return false; }
         // routed experts
         const size_t q8e = (size_t) (kH / 32) * 36;
         for (int r = 0; r < kB; ++r) {
-            const uint8_t* xq = D->normed_q8 + (size_t) r * q8e;
+            const uint8_t* xq = D->fq4 ? nullptr : D->normed_q8 + (size_t) r * q8e;
             for (int k = 0; k < kTopK; ++k) {
                 const int e = picks[r][k];
                 const float w = wts[r][k];
                 if (e < 0) continue;
                 const float* xr = D->normed + (size_t) r * kH;
                 gf::MvJob je[2] = {
-                    {L.exp_gate(e), xq, xr, D->gate_tmp, nullptr, 1.0f, 8, kH, kInter},
-                    {L.exp_up(e), xq, xr, D->up_tmp, nullptr, 1.0f, 8, kH, kInter},
+                    {L.eg[e].w, xq, xr, D->gate_tmp, nullptr, 1.0f, L.eg[e].type, kH, kInter},
+                    {L.eu[e].w, xq, xr, D->up_tmp, nullptr, 1.0f, L.eu[e].type, kH, kInter},
                 };
                 if (!gf::mv(je, 2, s)) { err = "ling dspark: routed gate/up"; return false; }
                 ld_swiglu_k<<<(unsigned) ((kInter + 255) / 256), 256, 0, s>>>(D->gate_tmp, D->up_tmp, D->act_tmp, kInter);
-                gf::quantize_q8_1(D->act_tmp, D->act_q8, kInter, s);
-                gf::MvJob jd = {L.exp_down(e), D->act_q8, D->act_tmp, D->down_tmp, nullptr, 1.0f, 8, kInter, kH};
+                if (!D->fq4) gf::quantize_q8_1(D->act_tmp, D->act_q8, kInter, s);
+                gf::MvJob jd = {L.ed[e].w, D->act_q8, D->act_tmp, D->down_tmp, nullptr, 1.0f, L.ed[e].type, kInter, kH};
                 if (!gf::mv(&jd, 1, s)) { err = "ling dspark: routed down"; return false; }
                 ld_axpy_k<<<(unsigned) ((kH + 255) / 256), 256, 0, s>>>(D->moe_out + (size_t) r * kH, D->down_tmp, w,
                                                                       kH);
@@ -1214,14 +1671,26 @@ bool Glm5Model::lingd_draft(int32_t y, int32_t* drafts, float* conf, std::string
         if (!gf::mvn(&jh, 1, kB, s)) { err = "ling dspark: target output head"; return false; }
     }
     // Markov chain: 5 sequential top-1 steps over the shared rank-256 head
-    for (int step = 0; step < kB; ++step) {
-        ld_markov_top1_k<<<D->n_vocab_blks, 256, 0, s>>>((const float*) D->logits, (const uint16_t*) D->markov_w1,
-                                                         (const uint16_t*) D->markov_w2, D->seq_dev, D->blk_pairs, kV,
-                                                         step);
-        ld_pick_merge_k<<<1, 256, 0, s>>>(D->blk_pairs, D->n_vocab_blks, nullptr, D->seq_dev, step);
+    if (D->fq4) {
+        for (int step = 0; step < kB; ++step) {
+            ld_gather_k<<<1, 256, 0, s>>>(D->W1_T, D->seq_dev, step, D->mvec, kRank, kV);
+            gf::MvJob jm = {D->markov_w2_fq, nullptr, D->mvec, D->mkv_scores, nullptr, 1.0f,
+                            strata::kernels::fitq::kTypeFITQ, kRank, kV};
+            if (!gf::mv(&jm, 1, s)) { err = "ling dspark: FITQ markov w2"; return false; }
+            ld_argmax_add_k<<<1, 256, 0, s>>>(D->mkv_scores, D->logits + (size_t) step * kV, D->seq_dev + step + 1, kV);
+        }
+        ld_conf_fq_k<<<kB, 256, 0, s>>>(D->xf, D->W1_T, D->seq_dev, D->conf_w, D->conf_bias_h, D->conf_dev,
+                                        kH, kRank, kV, kB);
+    } else {
+        for (int step = 0; step < kB; ++step) {
+            ld_markov_top1_k<<<D->n_vocab_blks, 256, 0, s>>>((const float*) D->logits, (const uint16_t*) D->markov_w1,
+                                                             (const uint16_t*) D->markov_w2, D->seq_dev, D->blk_pairs, kV,
+                                                             step);
+            ld_pick_merge_k<<<1, 256, 0, s>>>(D->blk_pairs, D->n_vocab_blks, nullptr, D->seq_dev, step);
+        }
+        ld_conf_k<<<kB, 256, 0, s>>>(D->xf, (const uint16_t*) D->markov_w1, D->seq_dev, D->conf_w, D->conf_bias_h,
+                                     D->conf_dev, kH, kRank, 1, kB);
     }
-    ld_conf_k<<<kB, 256, 0, s>>>(D->xf, (const uint16_t*) D->markov_w1, D->seq_dev, D->conf_w, D->conf_bias_h, D->conf_dev,
-                                 kH, kRank, 1, kB);
     int h_seq[kB + 1];
     float h_conf[kB];
     cudaMemcpyAsync(h_seq, D->seq_dev, sizeof h_seq, cudaMemcpyDeviceToHost, s);

@@ -333,6 +333,7 @@ fitq_dense_epilogue_kernel(const float* __restrict__ part, const float* __restri
 
     if (block_n == 128 && (rot_out == 128 || rot_out == 1)) {
         const uint32_t col = first + tid;
+        if ((int) col >= N) return;
         float v = scale_row(part[(size_t) r * N + col], (uint32_t) code, unit, s_row[col]);
         if (rot_out == 128) {
             __shared__ float sm[128];
@@ -891,7 +892,8 @@ bool prepare(int max_rows, int max_k, int max_n) {
 
 bool dense_run(const DenseWeight& w, const void* x, int ldx, int rows, float* y, int ldy, float alpha,
                const float* bias, Input src, cudaStream_t s) {
-    if (rows <= 0 || w.n <= 0 || w.k <= 0 || w.n % 128 != 0 || w.k % 128 != 0) return false;
+    if (rows <= 0 || w.n <= 0 || w.k <= 0 || w.k % 128 != 0) return false;
+    if (w.n % 128 != 0 && !(w.rot_out == 1 && w.n % 32 == 0)) return false;
     if (w.code < 0 || w.code > 15 || !power2_le512(w.rot_in) || !power2_le512(w.rot_out)) return false;
     if (w.rot_in <= 0 || w.rot_out <= 0 || w.k % w.rot_in != 0 || w.n % w.rot_out != 0) return false;
     if ((w.rot_in > 1 && w.sign_in == nullptr) || (w.rot_out > 1 && w.out_signs == nullptr)) return false;
@@ -949,7 +951,7 @@ bool dense_run(const DenseWeight& w, const void* x, int ldx, int rows, float* y,
             else
                 fitq_dense_any_kernel<<<g_st, 256, 0, s>>>(w.w, sc->xrot, sc->part, rn, w.n, w.k, w.code);
         }
-        const dim3 g_epi((unsigned) (w.n / blk_n), (unsigned) rn);
+        const dim3 g_epi((unsigned) cdiv_i(w.n, blk_n), (unsigned) rn);
         fitq_dense_epilogue_kernel<<<g_epi, 128, 0, s>>>(sc->part, w.s_row, w.out_signs, yout, rn, w.n, w.code,
                                                          w.unit, w.rot_out, blk_n, ldy, alpha, bias);
         const cudaError_t e = cudaGetLastError();
