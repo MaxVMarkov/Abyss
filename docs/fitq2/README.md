@@ -112,10 +112,10 @@ a setup step. A minimal text + vision config (put the real per-slot API key in `
 
 ```json
 {
-  "exe": "/media/veracrypt2/WORKS/LLM/Abyss/build-linux/abyss",
+  "exe": "/path/to/Abyss/build-linux/abyss",
   "args": ["--glm-pack", "/path/to/Ling-3.3-flash-FITQ2-2.5bpw-dense4bpw/snapshots/de9b009509b873cd9b6adf829a2f2c4d599c4897/pack",
            "--max-context", "262144", "--prefill", "auto"],
-  "cwd": "/media/veracrypt2/WORKS/LLM/Abyss",
+  "cwd": "/path/to/Abyss",
   "tokenizer": "/path/to/Ling-3.3-flash-FITQ2-2.5bpw-dense4bpw/snapshots/de9b009509b873cd9b6adf829a2f2c4d599c4897/pack/tokenizer",
   "model_name": "ling-3.3-flash-fitq2",
   "gpu": 0,
@@ -130,7 +130,7 @@ a setup step. A minimal text + vision config (put the real per-slot API key in `
     "STRATA_GLM_RESERVE_MB": "1024"
   },
   "vision": {
-    "exe": "/media/veracrypt2/WORKS/LLM/Abyss/build-linux/abyss-vision",
+    "exe": "/path/to/Abyss/build-linux/abyss-vision",
     "mmproj": "/path/to/Xylolabs--Ling-3.3-flash-GGUF/snapshots/<rev>/mmproj-Ling-3.3-flash-F16.gguf",
     "model": "/path/to/Ling-3.3-flash-FITQ2-2.5bpw-dense4bpw/snapshots/de9b009509b873cd9b6adf829a2f2c4d599c4897/fitq-ling.gguf",
     "gpu": true,
