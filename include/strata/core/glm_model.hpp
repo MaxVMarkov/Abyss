@@ -1528,6 +1528,7 @@ public:
     // ---- Ling-3.3-flash official DSpark drafter (src/core/ling_dspark.cu, STRATA_LING_DSPARK=<checkpoint dir>)
     void* lingd_ = nullptr;
     bool lingd_load(std::string& err);
+    bool lingd_load_fq4(const std::string& dir, std::string& err);
     void lingd_destroy();
     void lingd_reset();
     void lingd_report() const;
