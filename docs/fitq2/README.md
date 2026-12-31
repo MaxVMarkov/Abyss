@@ -27,12 +27,14 @@ The only FITQ 2.0 checkpoint this fork has been run with is:
   2.5 bpw), rotations 128 in / 128 out, blob 4,942,656 bytes (4.71 MiB) in the
   `[gate | up | down]` layout, each part `[weights | s_row | out_signs]` 16-byte aligned.
 - No MTP/NextN weights: `config.json` has `num_nextn_predict_layers = 0` and neither
-  `pack/index.txt` nor `pack/fitq.txt` has `blk.72` / nextn entries. There is no drafter on this
-  checkpoint; the DSpark drafter is a separate model and is not connected to the Ling path.
+  `pack/index.txt` nor `pack/fitq.txt` has `blk.72` / nextn entries. There is no learned
+  drafter on this checkpoint; the DSpark drafter is a separate model and is not connected to
+  the Ling path. Adaptive n-gram/copy drafts still work (below).
 
 Tested on 31.12.2026 on an **RTX 5090 32 GB** (sm_120a), i9-14900K (AVX2 + AVX-VNNI, no
-AVX-512), 183.7 GiB RAM, CUDA 13.4, context 262,144 tokens, engine fork `2a41f150`
-(`v1.3.330-58-g2a41f150`).
+AVX-512), 183.7 GiB RAM, CUDA 13.4, context 262,144 tokens, engine fork `9b1c770f`
+(`v1.3.330-61-g9b1c770f`; the base decode/prefill numbers were measured on `2a41f150`,
+copy drafting was added in `9b1c770f`).
 
 ## What works
 
@@ -51,6 +53,12 @@ AVX-512), 183.7 GiB RAM, CUDA 13.4, context 262,144 tokens, engine fork `2a41f15
 - **Prompt path:** grouped BF16 MMA over the expert rows in `glm_prefill.cu` (`run_set_fitq` ->
   `fitq::prompt_expert`), with the rows split across blocks (`m_chunk = 32` by default;
   `STRATA_FITQ_PROMPT_M` overrides with 16, 32, 64 or 128).
+- **Speculative n-gram/copy drafts (`9b1c770f`):** enabled for Ling, including this FITQ pack:
+  adaptive repeat/continuation windows draft up to 5 tokens (6 columns, so the FITQ dense verify
+  rows stay on the exact stage-1 path). Verify runs on the token path: Ling CSA layers replay
+  `fast_ling_csa` column by column instead of the prompt mixer. With the decode CPU lane off
+  the greedy answer is bit-for-bit the same with and without drafts (367-token copy and
+  193-token prose); see the copy-draft measurement below.
 - **Vision:** works on demand through `abyss-vision`, using the standard
   `mmproj-Ling-3.3-flash-F16.gguf` from the IQ2_M snapshot (`"prep": "ling3vl"`, on-demand
   VRAM lending). `fitq-ling.gguf` holds the exact BF16 vision tensors, but it is not an mmproj
@@ -78,6 +86,13 @@ enabled on demand, `STRATA_GLM_RAM_GB=176`, `STRATA_GLM_RAM_RESIDENT=1`,
 | Quality probes | **8/9**, same as IQ2_M; both miss only the formal `fibo_code` check (the check requires the literal `6765`, the model writes `print(fib(20))`) | 8/9 |
 | Vision probe | 900x220 text image: exact transcription, 4.6-5.0 s | works |
 
+**Copy drafts (`9b1c770f`, 2026-12-31).** A 397-token prompt asking to repeat 20 lines verbatim
+generated 367 tokens: **14.7 s = 25.0 tok/s** with drafts against **16.9 s = 21.7 tok/s**
+without (`STRATA_DS4_SPEC=0 STRATA_Q35_COPY_K=0`), with 218 of 225 drafts accepted (96.9%).
+The greedy answer is identical with the CPU lane off (367-token copy and 193-token prose).
+Math (`1788 * 42 + 999` -> `76095`) and normal prose stay coherent; prose decode is within
+noise of the no-draft run (~17-18 tok/s).
+
 Notes on the numbers: the ABBA run used the engine before the split-M prompt patch
 (`5556f4c`, pre-rebase); the split-M prompt patch (`2a41f150`) raised prefill to the values in
 the table (from 424 / 527 / 548 tok/s for 4K / 16K / 32K). Decode and quality were unchanged
@@ -93,8 +108,8 @@ measured for this FITQ pack; the 9-probe task set is the only quality comparison
 - **CUDA only** for FITQ kernels; the HIP build has stubs that return false (Ling itself runs
   on CUDA here). The CPU lane needs AVX-VNNI (without it the CPU lane stays off; the GPU path
   still works).
-- **No MTP/NextN and no DSpark drafter** on this checkpoint (weights absent; DSpark is not
-  integrated into the Ling path).
+- **No learned MTP/NextN or DSpark drafter** on this checkpoint (weights absent; DSpark is
+  not integrated into the Ling path). Adaptive n-gram/copy drafts are enabled by default.
 - **Prompt CPU share is off for FITQ.** Staged prompt experts are computed on the GPU (split-M
   MMA); the CPU lane is used by decode only.
 - **No `setup-deepseek.sh --model` entry yet.** Use the prebuilt `pack/` from the checkpoint;
