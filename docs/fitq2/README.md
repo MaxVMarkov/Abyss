@@ -151,6 +151,32 @@ for fq4 and `16.0` for fq2p5:
   and would require extra conversion/kernels; FITQ fq4/fq2p5 already use the target's FITQ
   dense kernels.
 
+**Applicability: which drafter gives a real result.** On the tested 32 GB FITQ host the
+answer is the adaptive n-gram/copy draft path, not learned DSpark:
+
+- **n-gram/copy drafts (default, `9b1c770f`):** real gain, zero extra weights or VRAM. A
+  367-token verbatim copy ran **25.0 tok/s vs 21.7 tok/s** without drafts (+15%, 218/225
+  drafts accepted = 96.9%), with greedy output identical to the no-draft run when the CPU
+  lane is off. Ordinary prose stays within noise (~17-18 tok/s); the drafts only fire on
+  repeated suffixes, so misses cost almost nothing.
+- **DSpark (opt-in, `7285a526` / `2793eccd`):** technically works (BF16/Q8, `fq4` and
+  `fq2p5` all load and reach 66-85% acceptance on kept windows at `THR=0.6`), but on this
+  host it is neutral or slower in every measured workload. Decode spends ~80% of its time on
+  RAM-tier expert fetches and only ~12% on dense weights, and each verify column fetches its
+  own 8 routed experts over PCIe / the CPU lane, so a k-draft window costs about k+1 columns.
+  Sizing the target pool around the drafter's 2.15-6.77 GiB also removes target expert slots.
+  It should pay only where the target's routed experts are resident in fast VRAM (or on a
+  much larger-VRAM host).
+- **Quantized DSpark choice:** if DSpark is used, `fq4` is the better balance (76/70/85%
+  acceptance, 5.8-6.9 ms drafts, 3.27 GiB VRAM); `fq2p5` saves 1.1 GiB (2.15 GiB) at slightly
+  lower acceptance and slower draft decode. BF16/Q8 is for bring-up/comparison only. **Q4_K /
+  NVFP4 are not worth pursuing:** same ~4-bit footprint as `fq4`, no native loader, and extra
+  conversion/kernels.
+- **Recommendation:** keep the default pool-18 config with copy drafts enabled; leave
+  `STRATA_LING_DSPARK` unset on 32 GB FITQ hosts. If you do test DSpark, use `fq4` with
+  `STRATA_DS4_DSPARK_THR=0.6` and compare it against a same-pool copy-draft baseline, not
+  against the pool-18 baseline.
+
 Notes on the numbers: the ABBA run used the engine before the split-M prompt patch
 (`5556f4c`, pre-rebase); the split-M prompt patch (`2a41f150`) raised prefill to the values in
 the table (from 424 / 527 / 548 tok/s for 4K / 16K / 32K). Decode and quality were unchanged

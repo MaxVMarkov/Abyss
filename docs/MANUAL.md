@@ -2675,7 +2675,11 @@ VRAM, pool 15.65 GB/50 slots, acceptance 76/70/85% prose/sampled/code, 16.11/16.
 `fq2p5` (2.15 GiB, pool 16.90 GB/54 slots, acceptance 68/66/84%, 15.56/16.88/11.74 tok/s); `fq4` is the better
 balance, `fq2p5` saves 1.1 GiB, and Q4_K/NVFP4 drafters are not worth it (same 4-bit footprint as fq4, no native
 loader). Copy drafts remain the default; `STRATA_DS4_DSPARK_THR` (default 0.6) sets the draft confidence floor when
-DSpark is loaded.
+DSpark is loaded. Applicability on this 32 GB FITQ host: the adaptive n-gram/copy drafts are the method with a
+real gain (+15% on the verbatim-copy prompt, 25.0 vs 21.7 tok/s, no extra weights/VRAM, greedy exact with the CPU
+lane off); DSpark is technically working but neutral/slower because each verify column fetches its own RAM-tier
+experts and the drafter shrinks the target pool. Leave `STRATA_LING_DSPARK` unset unless the target's routed experts
+fit in fast VRAM; if tested, prefer `fq4` over `fq2p5` and BF16/Q8, and compare against a same-pool copy-draft baseline.
 Uniform code-7/rot-128 experts only; `STRATA_FITQ_PROMPT_M` (default 32) tunes the prompt block rows.
 Details: [FITQ 2.0](fitq2/README.md), [MODELS](MODELS.md#ling-33-flash-beta).
 
