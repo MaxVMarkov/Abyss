@@ -28,11 +28,14 @@ The only FITQ 2.0 checkpoint Abyss has been run with is:
   `[gate | up | down]` layout, each part `[weights | s_row | out_signs]` 16-byte aligned.
 - No MTP/NextN weights: `config.json` has `num_nextn_predict_layers = 0` and neither
   `pack/index.txt` nor `pack/fitq.txt` has `blk.72` / nextn entries. There is no learned
-  drafter in this checkpoint; adaptive n-gram/copy drafts still work by default.
+  drafter in this checkpoint; the separate official `inclusionAI/Ling-3.3-flash-dspark`
+  checkpoint can be loaded with `STRATA_LING_DSPARK=<dir>` (experimental, opt-in; below).
+  Adaptive n-gram/copy drafts still work by default.
 
 Tested on 31.12.2026 on an **RTX 5090 32 GB** (sm_120a), i9-14900K (AVX2 + AVX-VNNI, no
 AVX-512), 183.7 GiB RAM, CUDA 13.4, context 262,144 tokens, engine `v1.3.330` with the FITQ
-2.0 changes.
+2.0 changes (base decode/prefill numbers, copy drafts and the optional DSpark drafter were
+measured on the same branch).
 
 ## What works
 
@@ -57,6 +60,17 @@ AVX-512), 183.7 GiB RAM, CUDA 13.4, context 262,144 tokens, engine `v1.3.330` wi
   `fast_ling_csa` column by column instead of the prompt mixer. With the decode CPU lane off
   the greedy answer is bit-for-bit the same with and without drafts (367-token copy and
   193-token prose); see the copy-draft measurement below.
+- **Official DSpark drafter (experimental, opt-in):**
+  `STRATA_LING_DSPARK=<dir>` loads either the official BF16 `inclusionAI/Ling-3.3-flash-dspark`
+  checkpoint (rev `75169994ab632375fed7c84011b090390ab04abc`, `draft_model.safetensors`
+  12,857,353,806 B; dense BF16 + Q8_0 routed experts, 6.77 GB VRAM) or a FITQ 2.0 drafter
+  folder (`fitq_manifest.json` + `model.safetensors`, 1179 linear matrices `fq4` or `fq2p5`
+  plus 25 exact): `fq4` takes 3.27 GiB VRAM, `fq2p5` 2.15 GiB. It has 3 layers of
+  bidirectional SWA-2048 absorbed MLA, 128 experts top-4 plus a shared expert, block 5, taps
+  [55, 63, 71], rank-256 Markov and confidence heads. Taps come from the token, verify and
+  prompt paths, and every proposed window is verified by the target. See the DSpark
+  measurements below; greedy output with the CPU lane off equals the no-drafter run
+  (193-token prose).
 - **Vision:** works on demand through `abyss-vision`, using the standard
   `mmproj-Ling-3.3-flash-F16.gguf` from the IQ2_M snapshot (`"prep": "ling3vl"`, on-demand
   VRAM lending). `fitq-ling.gguf` holds the exact BF16 vision tensors, but it is not an mmproj
@@ -91,6 +105,76 @@ The greedy answer is identical with the CPU lane off (367-token copy and 193-tok
 Math (`1788 * 42 + 999` -> `76095`) and normal prose stay coherent; prose decode is within
 noise of the no-draft run (~17-18 tok/s).
 
+**Experimental DSpark (2026-12-31).** On this 32 GB host the drafter takes
+6.77 GB VRAM, so the target's VRAM pool had to shrink from `STRATA_GLM_POOL_GB=18.0`
+(19.09 GiB) to `11.0` (12.21 GB, 39 slots/layer, RAM tier 161.00 GB, all 34,816 experts still
+resident); `STRATA_GLM_PREFILL_MB=4096` was used. Drafts took 2.7-4.9 ms. With
+`STRATA_DS4_DSPARK_THR=0.6`, 72-85% of drafts on kept windows were accepted (prose/sampled
+68-80%, code 85%, 5.14 tokens/step on code, 2.0-2.6 on prose/sampled); with
+`STRATA_DS4_DSPARK_THR=0.0` (all 5 drafts) 33-38% on prose/sampled and 83% on code (5.14-6.00
+tokens/step). Overall throughput was neutral or slightly below the default pool-18 config:
+same-pool-11 baseline ~15.8 tok/s prose against DSpark ~15.3-16.1; sampled ~16.4 against
+~15.9-17.7; code ~11.4 against ~11.4-11.7; copy prompt 20.3 tok/s with DSpark + copy drafts
+against 25.0 tok/s in the default pool-18 run. Window cost grows roughly linearly with columns
+because each column fetches its own 8 routed experts from the pinned RAM tier over PCIe / the
+CPU lane (~80% of decode time), so amortizing the ~12% dense weights does not offset the
+extra draft columns. DSpark is opt-in and not enabled in the default slot config; copy drafts
+remain the default. It is expected to pay where the target's routed experts are resident in
+fast VRAM.
+
+**FITQ 2.0 drafter quants (2026-12-31).** Two quantized DSpark drafters were
+tested with `STRATA_DS4_DSPARK_THR=0.6`, copy drafts off (`STRATA_Q35_COPY_K=0`,
+`STRATA_DS4_DSPARK_NGRAM=0`), `STRATA_GLM_PREFILL_MB=4096`; target pool `STRATA_GLM_POOL_GB=14.0`
+for fq4 and `16.0` for fq2p5:
+
+- **`JC1DA/Ling-3.3-Flash-DSpark-FITQ2-fq4`** (rev `50bd809e...`, `model.safetensors`
+  3,230,826,496 B, SHA-256 `d4e5d1fb252ff4ed40baf349a862bdfbc45fe9121acb41cca863c4fa01bb064c`,
+  `fitq verify` PASS): 3.27 GiB VRAM; target pool 15.65 GB, 50 slots/layer, RAM tier
+  157.56 GB. Drafts 5.8-6.9 ms; kept-window acceptance 76% prose, 70% sampled, 85% code;
+  2.18 / 2.42 / 5.07 tokens per step. Probe wall: prose 16.11 tok/s (190 tokens), code 11.87
+  (72), sampled 16.42 (400), math `76095`.
+- **fq2p5**, built from the official BF16 drafter with Morrowmake/fitq 2.0.6 (1179 `fq2p5` +
+  25 exact, `model.safetensors` 2,025,914,368 B, `fitq verify` PASS). The release quantizer accepts
+  only plain8/fq6/fq5/fq4 for standalone drafters; fq2p5 was enabled in
+  `fitq/convert/drafter.py` (the encoder itself supports `fq2p5:1x`). 2.15 GiB VRAM; target
+  pool 16.90 GB, 54 slots/layer, RAM tier 156.31 GB. Drafts 6.9-7.9 ms; acceptance 68% prose,
+  66% sampled, 84% code; 2.16 / 2.21 / 5.07 tokens per step. Probe wall: prose 15.56 tok/s
+  (203 tokens), code 11.74 (72), sampled 16.88 (400), math `76095`.
+- **Choice:** `fq4` is the better balance (higher acceptance, faster draft, 1.1 GiB more VRAM
+  than fq2p5); `fq2p5` trades ~1.1 GiB VRAM (4 target slots/layer) for slightly lower
+  acceptance and slower draft decode. Neither beats the default pool-18 copy-draft config
+  (copy prompt 25.0 tok/s); copy drafts remain the default and DSpark stays opt-in.
+  **Q4_K/NVFP4 drafters are not worth pursuing on this target:** they are the same 4-bit
+  footprint as `fq4` (no VRAM win over fq4/fq2p5), have no native loader in the DSpark path,
+  and would require extra conversion/kernels; FITQ fq4/fq2p5 already use the target's FITQ
+  dense kernels.
+
+**Applicability: which drafter gives a real result.** On the tested 32 GB FITQ host the
+answer is the adaptive n-gram/copy draft path, not learned DSpark:
+
+- **n-gram/copy drafts (default):** real gain, zero extra weights or VRAM. A
+  367-token verbatim copy ran **25.0 tok/s vs 21.7 tok/s** without drafts (+15%, 218/225
+  drafts accepted = 96.9%), with greedy output identical to the no-draft run when the CPU
+  lane is off. Ordinary prose stays within noise (~17-18 tok/s); the drafts only fire on
+  repeated suffixes, so misses cost almost nothing.
+- **DSpark (opt-in):** technically works (BF16/Q8, `fq4` and
+  `fq2p5` all load and reach 66-85% acceptance on kept windows at `THR=0.6`), but on this
+  host it is neutral or slower in every measured workload. Decode spends ~80% of its time on
+  RAM-tier expert fetches and only ~12% on dense weights, and each verify column fetches its
+  own 8 routed experts over PCIe / the CPU lane, so a k-draft window costs about k+1 columns.
+  Sizing the target pool around the drafter's 2.15-6.77 GiB also removes target expert slots.
+  It should pay only where the target's routed experts are resident in fast VRAM (or on a
+  much larger-VRAM host).
+- **Quantized DSpark choice:** if DSpark is used, `fq4` is the better balance (76/70/85%
+  acceptance, 5.8-6.9 ms drafts, 3.27 GiB VRAM); `fq2p5` saves 1.1 GiB (2.15 GiB) at slightly
+  lower acceptance and slower draft decode. BF16/Q8 is for bring-up/comparison only. **Q4_K /
+  NVFP4 are not worth pursuing:** same ~4-bit footprint as `fq4`, no native loader, and extra
+  conversion/kernels.
+- **Recommendation:** keep the default pool-18 config with copy drafts enabled; leave
+  `STRATA_LING_DSPARK` unset on 32 GB FITQ hosts. If you do test DSpark, use `fq4` with
+  `STRATA_DS4_DSPARK_THR=0.6` and compare it against a same-pool copy-draft baseline, not
+  against the pool-18 baseline.
+
 Notes on the numbers: the ABBA run used the engine before the split-M prompt patch; the split-M
 prompt patch raised prefill to the values in the table (from 424 / 527 / 548 tok/s for 4K /
 16K / 32K). Decode and quality were unchanged
@@ -106,8 +190,10 @@ measured for this FITQ pack; the 9-probe task set is the only quality comparison
 - **CUDA only** for FITQ kernels; the HIP build has stubs that return false (Ling itself runs
   on CUDA here). The CPU lane needs AVX-VNNI (without it the CPU lane stays off; the GPU path
   still works).
-- **No MTP/NextN weights or learned drafter** in this checkpoint. Adaptive n-gram/copy drafts
-  are enabled by default.
+- **No MTP/NextN weights or learned drafter** in this checkpoint. The official DSpark
+  drafter is available as an experimental opt-in (`STRATA_LING_DSPARK=<dir>`; BF16/Q8, FITQ 2.0
+  fq4 and fq2p5 drafter folders; see above); on this 32 GB host it is neutral/slower than the
+  default pool-18 config. Adaptive n-gram/copy drafts are enabled by default.
 - **Prompt CPU share is off for FITQ.** Staged prompt experts are computed on the GPU (split-M
   MMA); the CPU lane is used by decode only.
 - **No `setup-deepseek.sh --model` entry yet.** Use the prebuilt `pack/` from the checkpoint;
